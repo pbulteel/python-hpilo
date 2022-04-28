@@ -1,7 +1,7 @@
-# (c) 2011-2018 Dennis Kaarsemaker <dennis@kaarsemaker.net>
+# (c) 2011-2021 Dennis Kaarsemaker <dennis@kaarsemaker.net>
 # see COPYING for license details
 
-__version__ = "4.3"
+__version__ = "4.4.3"
 
 import codecs
 import io
@@ -400,7 +400,7 @@ class Ilo(object):
                 # Even more sadly, some iLOs are still using RC4-SHA
                 # which was dropped from the default cipher suite in
                 # Python 2.7.10 and Python 3.4.4. Add it back here :(
-                self.ssl_context.set_ciphers("RC4-SHA:" + ssl._DEFAULT_CIPHERS)
+                self.ssl_context.set_ciphers(ssl._DEFAULT_CIPHERS + ":RC4-SHA")
             return self.ssl_context.wrap_socket(
                 sock, server_hostname=self.hostname)
         except ssl.SSLError as exc:
@@ -558,8 +558,13 @@ class Ilo(object):
 
         if '<RIBCL VERSION="2.22"/>' in data:
             data = data.replace('<RIBCL VERSION="2.22"/>', '<RIBCL VERSION="2.22">')
+
+        # Remove binary 01 in xml output. This bug was seen on a faulty PSU.
+        if '\x01' in data:
+            data = data.replace('\x01', '')
+        
         # Quite a few unescaped quotation mark bugs keep appearing. Let's try
-        # to fix up the XML by replacing the last occurence of a quotation mark
+        # to fix up the XML by replacing the last occurrence of a quotation mark
         # *before* the position of the error.
         #
         # Definitely not an optimal algorithm, but this is not a hot path.
@@ -679,7 +684,7 @@ class Ilo(object):
             retval[key.lower()] = self._coerce(val)
         if list(element):
             fields = []
-            for child in element.getchildren():
+            for child in element:
                 if child.tag == 'FIELD':
                     fields.append(self._element_to_dict(child))
             if fields:
@@ -1171,7 +1176,7 @@ class Ilo(object):
         return self._info_tag('RIB_INFO', 'GET_FEDERATION_GROUP', attrib={'GROUP_NAME': group_name}, process=process)
 
     def get_federation_multicast(self):
-        """Get the iLO federation mulicast settings"""
+        """Get the iLO federation multicast settings"""
         return self._info_tag('RIB_INFO', 'GET_FEDERATION_MULTICAST')
 
     def get_fips_status(self):
@@ -1457,7 +1462,8 @@ class Ilo(object):
             rawvsp_port=None, vsp_software_flow_control=None,
             terminal_services_port=None,
             shared_console_enable=None, shared_console_port=None, remote_console_acquire=None,
-            telnet_enable=None, ssl_empty_records_enable=None,
+            telnet_enable=None, ssl_empty_records_enable=None, remote_console_status=None,
+            ribcl_status=None, virtual_media_status=None, webgui_status=None, webserver_status=None,
 
             # Security settings
             min_password=None, enforce_aes=None, authentication_failure_logging=None,
@@ -1469,6 +1475,8 @@ class Ilo(object):
             remote_syslog_enable=None, remote_syslog_server_address=None, remote_syslog_port=None,
             alertmail_enable=None, alertmail_email_address=None,
             alertmail_sender_domain=None, alertmail_smtp_server=None, alertmail_smtp_port=None,
+            alertmail_smtp_auth_enable=None, alertmail_smtp_auth_username=None,
+            alertmail_smtp_secure_enable=None,
 
             # Console capturing
             vsp_log_enable=None,
@@ -1487,7 +1495,46 @@ class Ilo(object):
            many settings only work on certain iLO models and firmware versions"""
         vars = dict(locals())
         del vars['self']
-        dont_map = ['authentication_failure_logging', 'authentication_failures_before_delay', 'serial_cli_speed']
+
+        # even though a get_global_settings returns the actual speed we have to use
+        # numerical values between 0 (unchanged) and 6 to represent speed
+        serial_cli_speed_options = {
+            '9600':   1,
+            '19200':  2,
+            '38400':  3,
+            '57600':  4,
+            '115200': 5,
+        }
+
+        # same with serial_cli_status
+        serial_cli_status_options = {
+            'Disabled':                        1,
+            'Enabled-No Authentication':       2,
+            'Enabled-Authentication Required': 3,
+        }
+
+        # and authentication_failure_logging
+        authentication_failure_logging_options = {
+            'Disabled':                  0,
+            'Enabled-every failure':     1,
+            'Enabled-every 2nd failure': 2,
+            'Enabled-every 3rd failure': 3,
+            'Enabled-every 5th failure': 5,
+        }
+
+        vars_mappings = {
+            "serial_cli_speed": serial_cli_speed_options,
+            "serial_cli_status": serial_cli_status_options,
+            "authentication_failure_logging": authentication_failure_logging_options
+        }
+
+        for var_name, var_mappings in vars_mappings.items():
+            if vars.get(var_name, None) is not None:
+                var_value = str(vars.get(var_name))
+                vars[var_name] = str(var_mappings.get(var_value,var_value))
+
+        dont_map = ['authentication_failure_logging', 'authentication_failures_before_delay', 'serial_cli_speed',
+                    'min_password', 'session_timeout', "serial_cli_status"]
         elements = [etree.Element(x.upper(), VALUE=str({True: 'Yes', False: 'No'}.get(vars[x], vars[x])))
                     for x in vars if vars[x] is not None and x not in dont_map] + \
                    [etree.Element(x.upper(), VALUE=str(vars[x]))
@@ -1514,7 +1561,7 @@ class Ilo(object):
             dhcpv6_stateful_enable=None, dhcpv6_stateless_enable=None, dhcpv6_sntp_settings=None,
             dhcpv6_domain_name=None, ilo_nic_auto_select=None, ilo_nic_auto_snp_scan=None,
             ilo_nic_auto_delay=None, ilo_nic_fail_over=None, gratuitous_arp=None,
-            ilo_nic_fail_over_delay=None):
+            ilo_nic_fail_over_delay=None, snp_port=None):
         """Configure the network settings for the iLO card. The static route arguments require
            dicts as arguments. The necessary keys in these dicts are dest,
            gateway and mask all in dotted-quad form"""
@@ -1524,8 +1571,12 @@ class Ilo(object):
         # For the ipv4 route elements, {'dest': XXX, 'gateway': XXX}
         # ipv6 routes are ipv6_dest, prefixlen, ipv6_gateway
         # IPv6 addresses may specify prefixlength as /64 (default 64)
+        dont_map = ['prefixlen', 'ilo_nic_auto_snp_scan', 'ilo_nic_auto_delay', 'ilo_nic_fail_over_delay', 'snp_port', 'vlan_id']
         elements = [etree.Element(x.upper(), VALUE=str({True: 'Yes', False: 'No'}.get(vars[x], vars[x])))
-                    for x in vars if vars[x] is not None and 'static_route_' not in x]
+                    for x in vars if vars[x] is not None and 'static_route_' not in x and x not in dont_map] + \
+                   [etree.Element(x.upper(), VALUE=str(vars[x]))
+                    for x in vars if vars[x] is not None and 'static_route_' not in x and x in dont_map]
+
         for key in vars:
             if 'static_route_' not in key or not vars[key]:
                 continue
@@ -1543,6 +1594,10 @@ class Ilo(object):
                     element.attrib.update({'VALUE': addr, 'PREFIXLEN': plen})
                 if 'PREFIXLEN' not in element.attrib:
                     element.attrib['PREFIXLEN'] = '64'
+            if "IPV6_STATIC_ROUTE_" in element.tag:
+                plen = element.attrib['PREFIXLEN']
+                if not isinstance(plen, basestring):
+                    element.attrib['PREFIXLEN'] = str(plen)
         return self._control_tag('RIB_INFO', 'MOD_NETWORK_SETTINGS', elements=elements)
     mod_network_settings.requires_dict = ['static_route_1', 'static_route_2', 'static_route_3',
         'ipv6_static_route_1', 'ipv6_static_route_2', 'ipv6_static_route_3']
@@ -1605,6 +1660,8 @@ class Ilo(object):
             if key.endswith('_priv'):
                 if isinstance(val, basestring):
                     val = val.replace('oemhp_', '').replace('_priv', '').split(',')
+                if not hasattr(val, '__iter__'):
+                    val = [val]
                 val = ','.join([str(privmap.get(x,x)) for x in val])
             else:
                 val = str({True: 'Yes', False: 'No'}.get(val, val))
@@ -1666,7 +1723,7 @@ class Ilo(object):
         return self._control_tag('SSO_INFO', 'MOD_SSO_SETTINGS', elements=elements)
 
     def mod_twofactor_settings(self, auth_twofactor_enable=None, cert_revocation_check=None, cert_owner_san=None, cert_owner_subject=None):
-        """Modify the twofactor authenticatino settings"""
+        """Modify the twofactor authentication settings"""
         elements = []
         if auth_twofactor_enable is not None:
             elements.append(etree.Element('AUTH_TWOFACTOR_ENABLE', VALUE=['No', 'Yes'][bool(auth_twofactor_enable)]))
@@ -1899,7 +1956,7 @@ class Ilo(object):
 
     def set_server_auto_pwr(self, setting):
         """Set the automatic power on delay setting. Valid settings are False,
-           True (for minumum delay), 15, 30, 45 60 (for that amount of delay)
+           True (for minimum delay), 15, 30, 45 60 (for that amount of delay)
            or random (for a random delay of up to 60 seconds.)"""
         setting = str({True: 'Yes', False: 'No'}.get(setting, setting))
         return self._control_tag('SERVER_INFO', 'SERVER_AUTO_PWR', attrib={'VALUE': setting})
